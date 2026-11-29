@@ -12,6 +12,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// One visual (wrapped) row of a block.
 #[derive(Clone, Debug)]
@@ -177,7 +179,9 @@ impl TextLayout {
         let x = window_x - self.bounds.left() - r.align_dx + r.x0;
         let l = &line.unwrapped_layout;
         let rtl = if bidi::has_rtl(&line.text) { bidi::index_for_x(l, &line.text, r.x0..r.x1, x) } else { None };
-        let ix = (start + rtl.unwrap_or_else(|| l.closest_index_for_x(x.max(px(0.))))).clamp(r.range.start, r.range.end);
+        let ix = (start + rtl.unwrap_or_else(|| {
+            if self.mono { code_index_for_x(l, x) } else { l.closest_index_for_x(x.max(px(0.))) }
+        })).clamp(r.range.start, r.range.end);
         (ix, self.row_wraps(ri) && ix == r.range.end)
     }
 
@@ -697,10 +701,14 @@ fn eq_geom(ix: usize, src: &str, fs: f32, row_w: f32, color: Hsla, eqno: u32, wi
 }
 
 fn font_for(spec: &TextSpec, m: &Marks) -> Font {
+    use std::sync::{Arc, LazyLock};
+    static CODE_FEATURES: LazyLock<FontFeatures> = LazyLock::new(|| {
+        FontFeatures(Arc::new(vec![("liga".into(), 0), ("calt".into(), 0)]))
+    });
     let family: SharedString = if spec.mono || m.code { theme::mono_font().into() } else if let Some(f) = spec.font { f.into() } else if spec.doc_font { theme::body_font().into() } else { theme::ui_family().into() };
     Font {
         family,
-        features: FontFeatures::default(),
+        features: if spec.mono { CODE_FEATURES.clone() } else { FontFeatures::default() },
         // a field drawn as the UI's own labels (`font` the UI's sans: a table's cell) falls back as they do
         fallbacks: if spec.font == Some(theme::DOC_UI_FONT) { None } else { Some(FontFallbacks::from_fonts(vec!["PingFang SC".into(), "Apple Color Emoji".into()])) },
         weight: if m.bold { bold_weight() } else { spec.weight },
@@ -918,11 +926,13 @@ impl Element for RichTextElement {
         // `CJK_PUNCT_FONT`), inline code or a fallback face (Windows, Linux) moved the whole line by
         // 0.3–0.5pt, up or down by the family, as it was typed and deleted.
         let fixed = self.spec.metrics.is_some();
+        let ts = window.text_system();
+        let font_id = || ts.resolve_font(&font_for(&self.spec, &Marks::default()));
+        let cell = self.spec.mono.then(|| ts.layout_width(font_id(), font_size, '0'));
         let metrics = self.spec.metrics.map(|(a, d)| (px(a), px(d))).unwrap_or_else(|| {
-            let ts = window.text_system();
-            let id = ts.resolve_font(&font_for(&self.spec, &Marks::default()));
+            let font_id = font_id();
             // Font metrics' descent is signed (below the baseline); shaped line layouts' is a distance.
-            (ts.ascent(id, font_size), px(f32::from(ts.descent(id, font_size)).abs()))
+            (ts.ascent(font_id, font_size), px(f32::from(ts.descent(font_id, font_size)).abs()))
         });
         let mut eq_src: Vec<(usize, ObjSrc)> = vec![];
         let (text, runs) = if self.text.is_empty() {
@@ -986,6 +996,10 @@ impl Element for RichTextElement {
             }
             (SharedString::from(text), runs)
         };
+        // Shape a blank glyph for each tab, even on platforms that omit it.
+        // Its byte offset still points to the original tab.
+        let shaped_text = if cell.is_some() && text.contains('\t') { text.replace('\t', " ").into() } else { text.clone() };
+        let rtl = cell.is_some() && bidi::has_rtl(&text);
         let wrap = self.spec.wrap;
         let spacing = px(self.spec.letter_spacing);
         let fs = self.spec.size;
@@ -1014,7 +1028,7 @@ impl Element for RichTextElement {
             let custom = spacing != px(0.) || !eq_src.is_empty() || breaks.is_some();
             let mut lines = window
                 .text_system()
-                .shape_text(text.clone(), font_size, &runs, if custom { None } else { wrap_width }, None)
+                .shape_text(shaped_text.clone(), font_size, &runs, if custom || cell.is_some() && !rtl { None } else { wrap_width }, None)
                 .unwrap_or_default();
             let row_w = wrap_width.or(known.width).map_or(f32::INFINITY, f32::from);
             let mut eqno = eq_counter;
@@ -1037,12 +1051,15 @@ impl Element for RichTextElement {
             let mut rows = vec![];
             let mut h = px(0.);
             let mut w = px(0.);
-            for mut l in lines.drain(..) {
+            for (mut l, original) in lines.drain(..).zip(text.split('\n')) {
                 let len = l.len();
                 let line_eqs: Vec<&EqGeom> = eqs.iter().map(|e| &**e).filter(|e| e.ix >= start && e.ix < start + len).collect();
                 if let Some(b) = &breaks {
                     let rows = b(&l.text);
                     break_line(&mut l, &rows);
+                } else if let Some(cell) = cell {
+                    if original.contains('\t') { l.text = original.into(); }
+                    layout_code_line(&mut l, cell, wrap_width);
                 } else if custom {
                     adjust_line(&mut l, spacing, &line_eqs, start, wrap_width);
                 }
@@ -1498,6 +1515,96 @@ impl RichTextElement {
     }
 }
 
+/// One narrow cell for Latin and box drawing, two for wide Unicode clusters.
+/// Keep the shaper's glyphs and their offsets within a cluster, and move the
+/// cluster origin to the same grid used by wrapping and editing.
+fn layout_code_line(line: &mut WrappedLine, cell: Pixels, wrap_width: Option<Pixels>) {
+    let text = &line.text;
+    let src = &line.unwrapped_layout;
+    let mut runs = src.runs.clone();
+    if !text.is_ascii() {
+        let starts: Vec<_> = text.grapheme_indices(true).map(|(ix, _)| ix).collect();
+        for g in runs.iter_mut().flat_map(|r| &mut r.glyphs) {
+            if g.index < text.len() {
+                g.index = starts[starts.partition_point(|&ix| ix <= g.index) - 1];
+            }
+        }
+    }
+    // Width comes from the logical text, even when glyphs are in visual order.
+    let mut starts: Vec<_> = runs.iter().flat_map(|r| &r.glyphs).map(|g| g.index).collect();
+    starts.push(text.len());
+    starts.sort_unstable();
+    starts.dedup();
+    let mut cols = 0;
+    let mut previous = None;
+    let mut source_x = px(0.);
+    let mut cell_x = px(0.);
+    for g in runs.iter_mut().flat_map(|r| &mut r.glyphs) {
+        if previous != Some(g.index) {
+            let end = starts[starts.partition_point(|&ix| ix <= g.index).min(starts.len() - 1)];
+            let cluster = &text[g.index..end];
+            source_x = g.position.x;
+            cell_x = cell * cols as f32;
+            // Match the editor's four-space indentation for pasted tabs.
+            cols += if cluster == "\t" { 4 - cols % 4 } else { cluster.width() };
+            previous = Some(g.index);
+        }
+        g.position.x = cell_x + (g.position.x - source_x);
+    }
+    let layout = LineLayout { font_size: src.font_size, width: cell * cols as f32, ascent: src.ascent, descent: src.descent, runs, len: src.len };
+    // Bidirectional lines already have logical rows shaped separately by GPUI.
+    let wraps = if bidi::has_rtl(text) {
+        line.wrap_boundaries().to_vec()
+    } else {
+        wrap_width.map(|w| wrap_code_line(text, &layout, w)).unwrap_or_default()
+    };
+    let wrapped: &mut std::sync::Arc<WrappedLineLayout> = line;
+    *wrapped = std::sync::Arc::new(WrappedLineLayout { unwrapped_layout: std::sync::Arc::new(layout), wrap_boundaries: wraps.into(), wrap_width });
+}
+
+fn wrap_code_line(text: &str, layout: &LineLayout, width: Pixels) -> Vec<WrapBoundary> {
+    let mut last = None;
+    let mut clusters = layout.runs.iter().enumerate().flat_map(|(run_ix, r)| {
+        r.glyphs.iter().enumerate().map(move |(glyph_ix, g)| (WrapBoundary { run_ix, glyph_ix }, g))
+    }).filter(|(_, g)| last.replace(g.index) != Some(g.index)).peekable();
+    let mut wraps = vec![];
+    let mut start = px(0.);
+    let mut candidate = None;
+    while let Some((boundary, g)) = clusters.next() {
+        let x = g.position.x;
+        if x > start && let (Some(prev), Some(ch)) = (text[..g.index].chars().next_back(), text[g.index..].chars().next())
+            && can_break(prev, ch)
+        {
+            candidate = Some((boundary, x));
+        }
+        let end = clusters.peek().map_or(layout.width, |(_, next)| next.position.x);
+        if x > start && end - start > width {
+            let (b, x) = candidate.take().unwrap_or((boundary, x));
+            wraps.push(b);
+            start = x;
+            if g.position.x > start && end - start > width {
+                wraps.push(boundary);
+                start = g.position.x;
+            }
+        }
+    }
+    wraps
+}
+
+/// A click in a wide character's cell goes to its nearest edge, including
+/// the final cell where there is no following glyph to measure from.
+fn code_index_for_x(layout: &LineLayout, x: Pixels) -> usize {
+    let mut prev = (0, px(0.));
+    for g in layout.runs.iter().flat_map(|r| &r.glyphs) {
+        if g.index == prev.0 { continue; }
+        if x <= g.position.x {
+            return if x - prev.1 <= g.position.x - x { prev.0 } else { g.index };
+        }
+        prev = (g.index, g.position.x);
+    }
+    if x - prev.1 <= layout.width - x { prev.0 } else { layout.len }
+}
+
 /// GPUI has no letter-spacing: shift the glyphs of an unwrapped line the way
 /// CSS does (the spacing goes after every character), widen each equation's
 /// stand-in glyph to the equation's advance, and redo the wrapping on the
@@ -1758,6 +1865,41 @@ mod quote_tests {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
+    #[test]
+    fn code_grid_aligns_fallback_glyphs_and_wraps_on_grid_edges() {
+        use super::{code_index_for_x, layout_code_line, row_starts};
+        use gpui::{TextRun, TextSystem, WindowTextSystem, black, font, px};
+        use std::rc::Rc;
+        use std::sync::Arc;
+        let ts = Rc::new(WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(gpui_apple::AppleTextSystem::new())))));
+        for family in [".AppleSystemUIFontMonospaced", "Menlo"] {
+            let font = font(family);
+            let size = px(14.);
+            let cell = ts.layout_width(ts.resolve_font(&font), size, '0');
+            let shape = |text: &str, wrap| {
+                let run = TextRun { len: text.len(), font: font.clone(), color: black(), background_color: None, underline: None, strikethrough: None };
+                let mut line = ts.shape_text(text.replace('\t', " ").into(), size, &[run], None, None).unwrap().remove(0);
+                line.text = text.into();
+                layout_code_line(&mut line, cell, wrap);
+                line
+            };
+            for text in ["Q 支路│", "abcdef│", "中文  │", "中\t  │", "e\u{301}abc中│", "👩‍💻abcd│"] {
+                let line = shape(text, None);
+                let l = &line.unwrapped_layout;
+                let bar = text.find('│').unwrap();
+                assert_eq!(l.x_for_index(bar), cell * 6., "{family}: {text}");
+                assert_eq!(l.width, cell * 7.);
+                assert_eq!(code_index_for_x(l, cell * 6.25), bar);
+                assert_eq!(code_index_for_x(l, cell * 6.75), text.len());
+            }
+            let text = "a中b中";
+            let line = shape(text, Some(cell * 3.));
+            assert_eq!(row_starts(&line), [(0, px(0.)), (4, cell * 3.)]);
+            assert_eq!(code_index_for_x(&line.unwrapped_layout, cell * 4.5), 5);
+            assert_eq!(code_index_for_x(&line.unwrapped_layout, cell * 5.5), text.len());
+        }
+    }
+
     /// Rows cut where the board cuts them: the spaces dropped at a break
     /// take no room, so a row is as wide as the board's line.
     #[test]

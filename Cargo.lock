@@ -4353,6 +4353,7 @@ dependencies = [
  "sys-locale",
  "ttf-parser",
  "unicode-segmentation",
+ "unicode-width",
  "uuid",
  "vello_cpu",
  "wasm-bindgen",
